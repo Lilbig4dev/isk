@@ -1,5 +1,5 @@
-// ChimpLab VR mod loader .so
-// Quest IL2CPP, arm64-v8a
+// ChimpLab VR mod loader — Mono backend (confirmed from /files/il2cpp/etc/mono path)
+// Quest arm64-v8a
 // Mods:    /sdcard/Android/data/com.LILBIG4DEVSTUDIOS.ChimplabsRevived/files/mods/
 // Plugins: /sdcard/Android/data/com.LILBIG4DEVSTUDIOS.ChimplabsRevived/files/plugins/
 
@@ -13,65 +13,75 @@
 #include <sys/stat.h>
 #include <android/log.h>
 
-#define TAG     "ChimpLoader"
+#define TAG  "ChimpLoader"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-#define PKG     "com.LILBIG4DEVSTUDIOS.ChimplabsRevived"
-#define BASE    "/sdcard/Android/data/" PKG "/files"
+#define PKG  "com.LILBIG4DEVSTUDIOS.ChimplabsRevived"
+#define BASE "/sdcard/Android/data/" PKG "/files"
 #define MODS    BASE "/mods"
 #define PLUGINS BASE "/plugins"
 
-// ── IL2CPP domain/thread attach ──────────────────────────────────────────────
-typedef void* (*il2cpp_domain_get_t)();
-typedef void* (*il2cpp_thread_attach_t)(void*);
-typedef void* (*il2cpp_assembly_load_t)(void*, const char*);
-typedef void* (*il2cpp_resolve_icall_t)(const char*);
+// ── Mono API ─────────────────────────────────────────────────────────────────
+typedef void* MonoDomain;
+typedef void* MonoThread;
+typedef void* MonoAssembly;
+typedef void* MonoImageOpenStatus;
 
-static il2cpp_domain_get_t    _domain_get    = nullptr;
-static il2cpp_thread_attach_t _thread_attach = nullptr;
-static il2cpp_assembly_load_t _asm_load      = nullptr;
+typedef MonoDomain*   (*mono_get_root_domain_t)();
+typedef MonoThread*   (*mono_thread_attach_t)(MonoDomain*);
+typedef MonoAssembly* (*mono_assembly_open_full_t)(const char*, MonoImageOpenStatus*, int);
 
-static bool resolve_il2cpp()
+static mono_get_root_domain_t   _mono_domain     = nullptr;
+static mono_thread_attach_t     _mono_attach      = nullptr;
+static mono_assembly_open_full_t _mono_open       = nullptr;
+
+static const char* MONO_LIBS[] = {
+    "libmono.so",
+    "libmono-2.0.so",
+    "libunity.so",
+    nullptr
+};
+
+static bool resolve_mono()
 {
-    void* ga = dlopen("libil2cpp.so", RTLD_NOLOAD | RTLD_NOW);
-    if (!ga) ga = dlopen("libGameAssembly.so", RTLD_NOLOAD | RTLD_NOW);
-    if (!ga) {
-        LOGE("libil2cpp not found in process maps");
-        return false;
+    for (int i = 0; MONO_LIBS[i]; i++) {
+        void* h = dlopen(MONO_LIBS[i], RTLD_NOLOAD | RTLD_NOW);
+        if (!h) continue;
+
+        _mono_domain = (mono_get_root_domain_t)   dlsym(h, "mono_get_root_domain");
+        _mono_attach  = (mono_thread_attach_t)     dlsym(h, "mono_thread_attach");
+        _mono_open    = (mono_assembly_open_full_t)dlsym(h, "mono_assembly_open_full");
+
+        if (_mono_domain && _mono_attach && _mono_open) {
+            LOGI("mono symbols resolved from %s", MONO_LIBS[i]);
+            return true;
+        }
+        // reset and try next
+        _mono_domain = nullptr;
+        _mono_attach  = nullptr;
+        _mono_open    = nullptr;
     }
-    _domain_get    = (il2cpp_domain_get_t)   dlsym(ga, "il2cpp_domain_get");
-    _thread_attach = (il2cpp_thread_attach_t)dlsym(ga, "il2cpp_thread_attach");
-    _asm_load      = (il2cpp_assembly_load_t)dlsym(ga, "il2cpp_domain_assembly_open");
-    if (!_domain_get || !_thread_attach || !_asm_load) {
-        LOGE("failed to resolve il2cpp symbols");
-        return false;
-    }
-    LOGI("il2cpp symbols resolved");
-    return true;
+    return false;
 }
 
-// ── Make directories ──────────────────────────────────────────────────────────
+// ── Helpers ───────────────────────────────────────────────────────────────────
 static void mkdirs(const char* path)
 {
     struct stat st;
     if (stat(path, &st) == 0) return;
-    mkdir(path, 0777);
-    if (stat(path, &st) != 0)
-        LOGE("failed to create dir: %s", path);
+    if (mkdir(path, 0777) == 0)
+        LOGI("created: %s", path);
     else
-        LOGI("created dir: %s", path);
+        LOGE("mkdir failed: %s", path);
 }
 
-// ── Load every .dll in a directory ───────────────────────────────────────────
-static void load_dlls_from(const char* dir)
+static void load_dlls_from(const char* dir, MonoDomain* domain)
 {
     DIR* d = opendir(dir);
-    if (!d) { LOGI("dir not found (or empty): %s", dir); return; }
+    if (!d) { LOGI("dir empty/missing: %s", dir); return; }
 
-    void* domain = _domain_get();
-    if (!domain) { LOGE("il2cpp_domain_get returned null"); closedir(d); return; }
-    _thread_attach(domain);
+    _mono_attach(domain);
 
     struct dirent* entry;
     while ((entry = readdir(d)) != nullptr) {
@@ -80,11 +90,11 @@ static void load_dlls_from(const char* dir)
         if (len < 5) continue;
         if (strcmp(name + len - 4, ".dll") != 0) continue;
 
-        char full[512];
-        snprintf(full, sizeof(full), "%s/%s", dir, name);
-        LOGI("loading: %s", full);
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, name);
+        LOGI("loading: %s", path);
 
-        void* asm_ = _asm_load(domain, full);
+        MonoAssembly* asm_ = _mono_open(path, nullptr, 0);
         if (asm_)
             LOGI("  OK: %s", name);
         else
@@ -93,37 +103,46 @@ static void load_dlls_from(const char* dir)
     closedir(d);
 }
 
-// ── Main loader thread ────────────────────────────────────────────────────────
+// ── Main thread ───────────────────────────────────────────────────────────────
 static void* loader_thread(void*)
 {
-    LOGI("ChimpLab loader started, waiting for il2cpp...");
+    LOGI("ChimpLoader waiting for Mono runtime...");
 
-    // wait up to 30s for il2cpp to be loaded by Unity
+    // wait up to 30s for Unity to load mono
+    bool found = false;
     for (int i = 0; i < 300; i++) {
-        if (resolve_il2cpp()) break;
-        usleep(100000); // 100ms
-        if (i == 299) {
-            LOGE("timed out waiting for il2cpp, giving up");
-            return nullptr;
-        }
+        if (resolve_mono()) { found = true; break; }
+        usleep(100000);
+    }
+    if (!found) {
+        LOGE("timed out waiting for Mono — game may be pure IL2CPP?");
+        return nullptr;
     }
 
-    // ensure folders exist
+    MonoDomain* domain = _mono_domain();
+    if (!domain) {
+        LOGE("mono_get_root_domain returned null");
+        return nullptr;
+    }
+
+    // give Unity another 3s to finish initializing before we load mods
+    sleep(3);
+
     mkdirs(BASE);
     mkdirs(MODS);
     mkdirs(PLUGINS);
 
     LOGI("loading plugins...");
-    load_dlls_from(PLUGINS);
+    load_dlls_from(PLUGINS, domain);
 
     LOGI("loading mods...");
-    load_dlls_from(MODS);
+    load_dlls_from(MODS, domain);
 
-    LOGI("ChimpLab loader done");
+    LOGI("ChimpLoader done");
     return nullptr;
 }
 
-// ── Entry point (called by linker when .so is loaded) ────────────────────────
+// ── Entry point ───────────────────────────────────────────────────────────────
 __attribute__((constructor))
 static void on_load()
 {
